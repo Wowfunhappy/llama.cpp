@@ -1,0 +1,7 @@
+toolchain/build/
+deps/build/
+dist/
+logs/
+!toolchain/vendor/clang/lib/**/*.a
+!toolchain/vendor/clang/lib/*.a
+!toolchain/vendor/clang/lib/*.dylib

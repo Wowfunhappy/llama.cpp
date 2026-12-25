@@ -1,0 +1,71 @@
+// A group streams 16 keys at a time for 16 queries. Keep the online
+// softmax and its weighted values in registers. Reuse the key tile for V.
+__kernel void flash_@head@(INPUT(q), INPUT(k), INPUT(v), INPUT(mask), OUTPUT, float scale, float cap, int masked) {
+    uint t = get_local_id(0), lane = t % 8, row = t / 8;
+    uint token = 16 * get_group_id(0) + row, h = get_group_id(1), batch = get_group_id(2);
+    enum { dim = @head@ / 4 };
+    __local float4 tile[16][dim + 1];
+    __local float partial[16][8], scores[16][16];
+    __local float4 query[16][dim];
+    float4 acc[dim / 8];
+    q += offset(qt, 0, min(token, (uint)qt.n1 - 1), h, batch);
+    k += offset(kt, 0, 0, h / (qt.n2 / kt.n2), batch);
+    v += offset(vt, 0, 0, h / (qt.n2 / vt.n2), batch);
+    if (masked && token < qt.n1) mask += offset(maskt, 0, token, h % maskt.n2, batch % maskt.n3);
+#pragma unroll
+    for (uint j = 0; j < dim / 8; j++) {
+        query[row][lane + j * 8] = vload4(lane + j * 8, (__global const float *)q);
+        acc[j] = 0;
+    }
+    float peak = -INFINITY, total = 0;
+    for (uint base = 0; base < kt.n1; base += 16) {
+        for (uint i = t; i < dim * 16; i += 128) {
+            uint r = i / dim, d = i % dim;
+            tile[r][d] = base + r < kt.n1 ? vload_half4(d, (__global const half *)(k + (base + r) * kt.s1)) : 0;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        float2 logits = 0;
+#pragma unroll
+        for (uint j = 0; j < 2; j++) {
+            uint r = lane + 8 * j;
+            float sum = 0;
+#pragma unroll
+            for (uint d = 0; d < dim; ++d) sum += dot(query[row][d], tile[r][d]);
+            sum *= scale;
+            if (cap != 0) sum = cap * tanh(sum / cap);
+            if (base + r >= kt.n1 || token >= qt.n1) sum = -INFINITY;
+            else if (masked) sum += fp16(mask + (base + r) * maskt.s0);
+            logits[j] = sum;
+        }
+        partial[row][lane] = fmax(logits.x, logits.y);
+        barrier(CLK_LOCAL_MEM_FENCE);
+        float next = peak;
+        for (uint i = 0; i < 8; ++i) next = fmax(next, partial[row][i]);
+        float rescale = next == -INFINITY ? 0 : exp(peak - next);
+        peak = next;
+        float2 weights = peak == -INFINITY ? (float2)0 : exp(logits - peak);
+        for (uint j = 0; j < 2; ++j) scores[row][lane + 8 * j] = weights[j];
+        for (uint i = t; i < dim * 16; i += 128) {
+            uint r = i / dim, d = i % dim;
+            tile[r][d] = base + r < vt.n1 ? vload_half4(d, (__global const half *)(v + (base + r) * vt.s1)) : 0;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        total *= rescale;
+#pragma unroll
+        for (uint j = 0; j < dim / 8; ++j) acc[j] *= rescale;
+#pragma unroll 4
+        for (uint r = 0; r < 16; ++r) {
+            float w = scores[row][r];
+            total += w;
+#pragma unroll
+            for (uint j = 0; j < dim / 8; ++j) {
+                acc[j] = mad((float4)w, tile[r][lane + 8 * j], acc[j]);
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    if (token < qt.n1) {
+        __global float * dst = (__global float *)(out + offset(ot, 0, h, token, batch));
+        for (uint j = 0; j < dim / 8; ++j) vstore4(total > 0 ? acc[j] / total : (float4)0, lane + 8 * j, dst);
+    }
+}
